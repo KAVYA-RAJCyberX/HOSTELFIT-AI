@@ -1,5 +1,6 @@
 import {
   ActivityPlanDay,
+  ChatConversation,
   DailyMealPlan,
   HabitCheckItem,
   MessMenu,
@@ -420,4 +421,94 @@ export async function markNotificationReadInSupabase(
     .update({ is_read: true })
     .eq("id", notifId)
     .eq("user_id", userId);
+}
+
+export async function loadConversationsFromSupabase(
+  userId: string
+): Promise<ChatConversation[] | null> {
+  const supabase = createClient();
+  if (!supabase) return null;
+  try {
+    const { data: convs } = await supabase
+      .from("chat_conversations")
+      .select("*")
+      .eq("user_id", userId)
+      .order("updated_at", { ascending: false })
+      .limit(20);
+
+    if (!convs || convs.length === 0) return null;
+
+    const { data: msgs } = await supabase
+      .from("chat_messages")
+      .select("*")
+      .eq("user_id", userId)
+      .order("created_at", { ascending: true });
+
+    return convs.map((c) => ({
+      id: c.id,
+      title: c.title,
+      createdAt: c.created_at,
+      updatedAt: c.updated_at,
+      messages: (msgs || [])
+        .filter((m) => m.conversation_id === c.id)
+        .map((m) => ({
+          id: m.id,
+          role: m.role,
+          content: m.content,
+          timestamp: m.created_at,
+          source: m.source || undefined,
+        })),
+    }));
+  } catch {
+    return null;
+  }
+}
+
+export async function syncConversationToSupabase(
+  userId: string,
+  conv: ChatConversation
+) {
+  const supabase = createClient();
+  if (!supabase) return;
+  try {
+    await supabase.from("chat_conversations").upsert({
+      id: conv.id,
+      user_id: userId,
+      title: conv.title,
+      created_at: conv.createdAt,
+      updated_at: conv.updatedAt,
+    });
+    if (conv.messages.length > 0) {
+      await supabase.from("chat_messages").upsert(
+        conv.messages.map((m) => ({
+          id: m.id,
+          conversation_id: conv.id,
+          user_id: userId,
+          role: m.role,
+          content: m.content,
+          source: m.source ?? null,
+          created_at: m.timestamp,
+        }))
+      );
+    }
+  } catch {
+    // Graceful no-op if migration not yet applied
+  }
+}
+
+export async function deleteConversationFromSupabase(
+  userId: string,
+  conversationId: string
+) {
+  const supabase = createClient();
+  if (!supabase) return;
+  try {
+    await supabase
+      .from("chat_conversations")
+      .delete()
+      .eq("id", conversationId)
+      .eq("user_id", userId);
+  } catch {
+    // Graceful no-op
+  }
 }

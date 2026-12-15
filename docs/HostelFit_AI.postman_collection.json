@@ -1,0 +1,44 @@
+{
+  "info": {
+    "name": "HostelFit AI — Spring Boot REST API",
+    "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json"
+  },
+  "variable": [
+    { "key": "baseUrl", "value": "http://localhost:8080" },
+    { "key": "supabaseJwt", "value": "YOUR_SUPABASE_ACCESS_TOKEN" }
+  ],
+  "auth": {
+    "type": "bearer",
+    "bearer": [{ "key": "token", "value": "{{supabaseJwt}}", "type": "string" }]
+  },
+  "item": [
+    { "name": "Health Check", "request": { "method": "GET", "url": "{{baseUrl}}/actuator/health" } },
+    { "name": "Auth Me", "request": { "method": "GET", "url": "{{baseUrl}}/api/v1/auth/me" } },
+    { "name": "Get Profile", "request": { "method": "GET", "url": "{{baseUrl}}/api/v1/profile" } },
+    { "name": "Get Preferences", "request": { "method": "GET", "url": "{{baseUrl}}/api/v1/preferences" } },
+    { "name": "List Mess Menus", "request": { "method": "GET", "url": "{{baseUrl}}/api/v1/mess-menu" } },
+    { "name": "List Meals", "request": { "method": "GET", "url": "{{baseUrl}}/api/v1/meals" } },
+    {
+      "name": "Generate Meals",
+      "request": {
+        "method": "POST",
+        "header": [{ "key": "Content-Type", "value": "application/json" }],
+        "body": { "mode": "raw", "raw": "{\"dayOfWeek\":\"Monday\"}" },
+        "url": "{{baseUrl}}/api/v1/meals/generate"
+      }
+    },
+    { "name": "Get Activities", "request": { "method": "GET", "url": "{{baseUrl}}/api/v1/activities" } },
+    { "name": "Generate Schedule", "request": { "method": "POST", "url": "{{baseUrl}}/api/v1/schedule/generate" } },
+    { "name": "Get Progress", "request": { "method": "GET", "url": "{{baseUrl}}/api/v1/progress" } },
+    {
+      "name": "AI Chat",
+      "request": {
+        "method": "POST",
+        "header": [{ "key": "Content-Type", "value": "application/json" }],
+        "body": { "mode": "raw", "raw": "{\"message\":\"Explain Java OOP concepts.\"}" },
+        "url": "{{baseUrl}}/api/v1/ai/chat"
+      }
+    },
+    { "name": "AI Conversations", "request": { "method": "GET", "url": "{{baseUrl}}/api/v1/ai/conversations" } }
+  ]
+}

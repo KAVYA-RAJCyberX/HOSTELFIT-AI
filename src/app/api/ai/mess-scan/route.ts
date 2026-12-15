@@ -1,15 +1,40 @@
 import { NextRequest, NextResponse } from "next/server";
 import OpenAI from "openai";
+import { z } from "zod";
 import { DEMO_MESS_MENU, WEEKDAYS } from "@/lib/demo-data";
-import { MessMenuDay, Weekday } from "@/types";
+import {
+  authenticateApiRequest,
+  checkRateLimit,
+  parseJsonWithLimit,
+} from "@/lib/security";
+import type { MessMenuDay, Weekday } from "@/types";
 
-function parseTextMenuFallback(rawText: string): MessMenuDay[] {
+const MessScanSchema = z.object({
+  imageBase64: z
+    .string()
+    .max(5_000_000, "Image exceeds 5MB limit")
+    .refine(
+      (v) =>
+        !v ||
+        /^data:image\/(png|jpeg|jpg|webp);base64,/i.test(v),
+      "Only PNG, JPEG, or WebP images are supported"
+    )
+    .optional(),
+  rawText: z.string().max(15_000).optional(),
+});
+
+function parseTextMenuFallback(rawText: string): {
+  days: MessMenuDay[];
+  uncertain: boolean;
+} {
   const lines = rawText
     .split(/\r?\n/)
     .map((l) => l.trim())
     .filter(Boolean);
 
-  if (lines.length === 0) return DEMO_MESS_MENU.days;
+  if (lines.length === 0) {
+    return { days: DEMO_MESS_MENU.days, uncertain: true };
+  }
 
   const daysMap = new Map<Weekday, MessMenuDay>();
   for (const day of WEEKDAYS) {
@@ -18,63 +43,100 @@ function parseTextMenuFallback(rawText: string): MessMenuDay[] {
   }
 
   let currentDay: Weekday = "Monday";
+  let matchedSlots = 0;
+
   for (const line of lines) {
     const matchedDay = WEEKDAYS.find((d) =>
-      line.toLowerCase().startsWith(d.toLowerCase())
+      line.toLowerCase().includes(d.toLowerCase())
     );
     if (matchedDay) {
       currentDay = matchedDay;
-      continue;
     }
 
     const entry = daysMap.get(currentDay)!;
     const lower = line.toLowerCase();
     const items = line
-      .replace(/^(breakfast|lunch|snacks?|evening snack|dinner)\s*[:-]\s*/i, "")
+      .replace(
+        /^(monday|tuesday|wednesday|thursday|friday|saturday|sunday)?\s*[:/-]?\s*(breakfast|lunch|snacks?|evening snack|dinner)\s*[:-]\s*/i,
+        ""
+      )
       .split(/[,|]+/)
       .map((s) => s.trim())
       .filter(Boolean);
 
     if (items.length === 0) continue;
 
-    if (lower.includes("breakfast")) entry.breakfast = items;
-    else if (lower.includes("lunch")) entry.lunch = items;
-    else if (lower.includes("snack")) entry.eveningSnack = items;
-    else if (lower.includes("dinner")) entry.dinner = items;
+    if (lower.includes("breakfast")) {
+      entry.breakfast = items;
+      matchedSlots++;
+    } else if (lower.includes("lunch")) {
+      entry.lunch = items;
+      matchedSlots++;
+    } else if (lower.includes("snack")) {
+      entry.eveningSnack = items;
+      matchedSlots++;
+    } else if (lower.includes("dinner")) {
+      entry.dinner = items;
+      matchedSlots++;
+    }
   }
 
-  return WEEKDAYS.map((d) => daysMap.get(d)!);
+  return {
+    days: WEEKDAYS.map((d) => daysMap.get(d)!),
+    uncertain: matchedSlots < 2,
+  };
 }
 
 export async function POST(req: NextRequest) {
+  const auth = await authenticateApiRequest(req);
+  if (!auth.ok) return auth.response;
+
+  const rate = checkRateLimit(`mess-scan:${auth.userId}`, 10, 60_000);
+  if (!rate.allowed) {
+    return NextResponse.json(
+      { error: "Too many scan requests. Please wait a minute." },
+      { status: 429, headers: { "Retry-After": String(rate.retryAfterSec) } }
+    );
+  }
+
+  const parsed = await parseJsonWithLimit(req, MessScanSchema, 5_500_000);
+  if (!parsed.ok) return parsed.response;
+
+  const { imageBase64, rawText } = parsed.data;
+  if (!imageBase64 && !rawText?.trim()) {
+    return NextResponse.json(
+      { error: "Please upload a mess menu image or paste menu text." },
+      { status: 400 }
+    );
+  }
+
+  const apiKey = process.env.OPENAI_API_KEY;
+  const hasKey = Boolean(
+    apiKey && !apiKey.includes("your-openai-api-key") && apiKey.trim().length > 10
+  );
+
+  if (!hasKey) {
+    const result = rawText
+      ? parseTextMenuFallback(rawText)
+      : { days: DEMO_MESS_MENU.days, uncertain: true };
+    return NextResponse.json({
+      days: result.days,
+      uncertain: result.uncertain,
+      source: imageBase64 ? "ocr-demo-template" : "text-parser",
+      note: imageBase64
+        ? "Live Vision OCR requires OPENAI_API_KEY in .env.local. Loaded editable template—please review and adjust dishes below."
+        : result.uncertain
+        ? "Some menu lines were ambiguous. Please review and edit any dishes below before saving."
+        : "Extracted from your pasted menu text. Review and edit any items below.",
+    });
+  }
+
   try {
-    const body = await req.json();
-    const {
-      imageBase64,
-      rawText,
-    }: { imageBase64?: string; rawText?: string } = body;
-
-    const apiKey = process.env.OPENAI_API_KEY;
-    const hasKey = apiKey && !apiKey.includes("your-openai-api-key");
-
-    if (!hasKey) {
-      const days = rawText
-        ? parseTextMenuFallback(rawText)
-        : DEMO_MESS_MENU.days;
-      return NextResponse.json({
-        days,
-        source: imageBase64 ? "ocr-demo-template" : "text-parser",
-        note: imageBase64
-          ? "Parsed with local template (add OPENAI_API_KEY in .env.local for live Vision OCR on uploaded photos). You can edit any item below."
-          : "Extracted from your pasted menu text. You can edit any item below.",
-      });
-    }
-
     const openai = new OpenAI({ apiKey });
     const userContent: OpenAI.Chat.Completions.ChatCompletionContentPart[] = [
       {
         type: "text",
-        text: `Extract the 7-day hostel mess menu into JSON: { "days": [ { "day": "Monday".."Sunday", "breakfast": string[], "lunch": string[], "eveningSnack": string[], "dinner": string[] } ] }. ${rawText ? `Menu text:\n${rawText}` : ""}`,
+        text: `Extract the 7-day hostel mess menu into JSON: { "uncertain": boolean, "days": [ { "day": "Monday".."Sunday", "breakfast": string[], "lunch": string[], "eveningSnack": string[], "dinner": string[] } ] }. Set "uncertain": true if the image is blurry or partial. ${rawText ? `Menu text:\n${rawText}` : ""}`,
       },
     ];
 
@@ -97,34 +159,42 @@ export async function POST(req: NextRequest) {
         { role: "user", content: userContent },
       ],
       temperature: 0.2,
+      max_tokens: 1400,
     });
 
     const content = completion.choices[0]?.message?.content;
     if (!content) {
       return NextResponse.json({
         days: DEMO_MESS_MENU.days,
+        uncertain: true,
         source: "fallback",
+        note: "OCR returned empty output. Please edit the template below.",
       });
     }
 
-    const parsed = JSON.parse(content);
-    if (Array.isArray(parsed.days) && parsed.days.length > 0) {
+    const aiJson = JSON.parse(content);
+    if (Array.isArray(aiJson.days) && aiJson.days.length > 0) {
       return NextResponse.json({
-        days: parsed.days,
+        days: aiJson.days,
+        uncertain: Boolean(aiJson.uncertain),
         source: "openai-vision",
-        note: "Extracted via OpenAI Vision. Review and edit any items if needed.",
+        note: aiJson.uncertain
+          ? "Some parts of the image were hard to read. Please double-check and edit items below."
+          : "Extracted via OpenAI Vision. Review and edit any items if needed.",
       });
     }
 
     return NextResponse.json({
       days: DEMO_MESS_MENU.days,
+      uncertain: true,
       source: "fallback",
     });
-  } catch (err) {
-    console.error("Mess scan error:", err);
-    return NextResponse.json(
-      { error: "Failed to scan mess menu" },
-      { status: 500 }
-    );
+  } catch {
+    return NextResponse.json({
+      days: DEMO_MESS_MENU.days,
+      uncertain: true,
+      source: "fallback",
+      note: "OCR provider error. Loaded editable template below.",
+    });
   }
 }

@@ -3,6 +3,8 @@
 import React, { createContext, useContext, useEffect, useState } from "react";
 import {
   ActivityPlanDay,
+  BrowserNotificationSettings,
+  ChatConversation,
   ChatMessage,
   DailyMealPlan,
   HabitCheckItem,
@@ -32,9 +34,12 @@ import {
 } from "@/lib/planner-engine";
 import { createClient, isSupabaseConfigured } from "@/lib/supabase/client";
 import {
+  deleteConversationFromSupabase,
+  loadConversationsFromSupabase,
   loadUserBundleFromSupabase,
   markNotificationReadInSupabase,
   syncActivityPlansToSupabase,
+  syncConversationToSupabase,
   syncHabitsToSupabase,
   syncMealPlansToSupabase,
   syncMessMenuToSupabase,
@@ -43,6 +48,11 @@ import {
   upsertUserPreferencesToSupabase,
   upsertUserProfileToSupabase,
 } from "@/lib/supabase/sync";
+import {
+  clearUserScopedState,
+  loadUserScopedState,
+  saveUserScopedState,
+} from "@/lib/storage-isolation";
 
 interface AppState {
   isAuthenticated: boolean;
@@ -50,20 +60,29 @@ interface AppState {
   isLoading: boolean;
   user: UserProfile;
   preferences: UserPreferences;
+  messMenus: MessMenu[];
+  activeMessMenuId: string;
   messMenu: MessMenu;
   schedule: ScheduleItem[];
+  examWeekMode: boolean;
   weeklyMealPlans: DailyMealPlan[];
   weeklyActivityPlan: ActivityPlanDay[];
   habits: HabitCheckItem[];
   progressRecords: ProgressRecord[];
   notifications: NotificationItem[];
+  browserNotifications: BrowserNotificationSettings;
+  conversations: ChatConversation[];
+  activeConversationId: string;
   chatMessages: ChatMessage[];
 }
 
 interface AppContextValue extends AppState {
   supabaseEnabled: boolean;
   enterDemoMode: () => void;
-  signInWithEmail: (email: string, password: string) => Promise<{ error?: string }>;
+  signInWithEmail: (
+    email: string,
+    password: string
+  ) => Promise<{ error?: string }>;
   signUpWithEmail: (
     email: string,
     password: string,
@@ -74,15 +93,25 @@ interface AppContextValue extends AppState {
   signOut: () => Promise<void>;
   updateUserProfile: (patch: Partial<UserProfile>) => void;
   updatePreferences: (patch: Partial<UserPreferences>) => void;
-  completeOnboarding: (userPatch: Partial<UserProfile>, prefsPatch: Partial<UserPreferences>) => void;
+  completeOnboarding: (
+    userPatch: Partial<UserProfile>,
+    prefsPatch: Partial<UserPreferences>
+  ) => void;
   toggleScheduleComplete: (id: string) => void;
   regenerateSchedule: () => void;
+  setExamWeekMode: (enabled: boolean) => void;
   addScheduleItem: (item: Omit<ScheduleItem, "id">) => void;
   updateScheduleItem: (id: string, patch: Partial<ScheduleItem>) => void;
   deleteScheduleItem: (id: string) => void;
   updateMessMenu: (menu: MessMenu) => void;
+  addMessMenu: (menu: MessMenu) => void;
+  selectMessMenu: (id: string) => void;
   regenerateMealPlans: (day?: Weekday) => void;
-  replaceMealInPlan: (day: Weekday, mealId: string, replacement: PlannedMeal) => void;
+  replaceMealInPlan: (
+    day: Weekday,
+    mealId: string,
+    replacement: PlannedMeal
+  ) => void;
   toggleMealComplete: (day: Weekday, mealId: string) => void;
   toggleHabit: (id: string) => void;
   logWaterGlass: (delta: number) => void;
@@ -90,11 +119,40 @@ interface AppContextValue extends AppState {
   toggleActivityDayComplete: (day: Weekday) => void;
   regenerateActivityPlan: () => void;
   markNotificationRead: (id: string) => void;
-  appendChatMessages: (msgs: ChatMessage[]) => void;
+  updateBrowserNotifications: (
+    patch: Partial<BrowserNotificationSettings>
+  ) => void;
+  createConversation: (title?: string) => string;
+  selectConversation: (id: string) => void;
+  deleteConversation: (id: string) => void;
+  clearActiveConversation: () => void;
+  appendChatMessages: (msgs: ChatMessage[], conversationId?: string) => void;
+  updateChatMessage: (
+    conversationId: string,
+    messageId: string,
+    patch: Partial<ChatMessage>
+  ) => void;
   resetDemoData: () => void;
 }
 
-const STORAGE_KEY = "hostelfit_ai_state_v1";
+function makeDefaultConversation(): ChatConversation {
+  return {
+    id: "conv-welcome",
+    title: "Wellness & Hostel Chat",
+    createdAt: "2026-12-15T08:00:00.000Z",
+    updatedAt: "2026-12-15T08:00:00.000Z",
+    messages: [
+      {
+        id: "welcome-msg",
+        role: "assistant",
+        content:
+          "Hi! I'm **HostelFit AI**. Ask me anything—from organizing meals around your lectures or swapping today's mess food, to general questions, study routines, or explanations.",
+        timestamp: "2026-12-15T08:00:00.000Z",
+        source: "openai",
+      },
+    ],
+  };
+}
 
 function buildInitialState(authenticated = false, demo = false): AppState {
   const schedule = generateWeeklySchedule(DEMO_PREFERENCES);
@@ -106,6 +164,7 @@ function buildInitialState(authenticated = false, demo = false): AppState {
     DEMO_PREFERENCES,
     schedule
   );
+  const defaultConv = makeDefaultConversation();
 
   return {
     isAuthenticated: authenticated,
@@ -113,23 +172,34 @@ function buildInitialState(authenticated = false, demo = false): AppState {
     isLoading: false,
     user: DEMO_USER,
     preferences: DEMO_PREFERENCES,
+    messMenus: [DEMO_MESS_MENU],
+    activeMessMenuId: DEMO_MESS_MENU.id,
     messMenu: DEMO_MESS_MENU,
     schedule,
+    examWeekMode: false,
     weeklyMealPlans,
     weeklyActivityPlan,
     habits: DEMO_HABITS,
     progressRecords: DEMO_PROGRESS_RECORDS,
     notifications: DEMO_NOTIFICATIONS,
-    chatMessages: [
-      {
-        id: "welcome-msg",
-        role: "assistant",
-        content:
-          "Hi! I'm your HostelFit AI wellness companion. Ask me about hostel mess combinations, budget outside food, quick room workouts around your lectures, or building a calmer sleep routine.",
-        timestamp: "2026-12-15T08:00:00.000Z",
-      },
-    ],
+    browserNotifications: {
+      enabled: false,
+      quietStart: "22:30",
+      quietEnd: "07:00",
+    },
+    conversations: [defaultConv],
+    activeConversationId: defaultConv.id,
+    chatMessages: defaultConv.messages,
   };
+}
+
+function deriveActiveMessages(
+  conversations: ChatConversation[],
+  activeId: string
+): ChatMessage[] {
+  const found =
+    conversations.find((c) => c.id === activeId) || conversations[0];
+  return found ? found.messages : [];
 }
 
 const AppContext = createContext<AppContextValue | null>(null);
@@ -141,32 +211,27 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   }));
   const supabaseEnabled = isSupabaseConfigured();
 
-  // Hydrate from localStorage + Supabase session
+  // Hydrate from Supabase session or user-isolated localStorage
   useEffect(() => {
     let mounted = true;
 
     async function hydrate() {
       try {
-        const raw = localStorage.getItem(STORAGE_KEY);
-        if (raw) {
-          const parsed = JSON.parse(raw) as Partial<AppState>;
-          if (mounted && parsed.user) {
-            setState((prev) => ({
-              ...prev,
-              ...parsed,
-              isLoading: false,
-            }));
-            return;
-          }
-        }
-
         if (supabaseEnabled) {
           const supabase = createClient();
           if (supabase) {
             const { data } = await supabase.auth.getUser();
             if (data.user && mounted) {
+              const cached = loadUserScopedState<Partial<AppState>>(
+                localStorage,
+                data.user.id
+              );
               const base = buildInitialState(true, false);
-              const bundle = await loadUserBundleFromSupabase(data.user.id);
+              const [bundle, sbConvs] = await Promise.all([
+                loadUserBundleFromSupabase(data.user.id),
+                loadConversationsFromSupabase(data.user.id),
+              ]);
+
               const mergedUser: UserProfile = {
                 ...base.user,
                 id: data.user.id,
@@ -175,43 +240,102 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
                   (data.user.user_metadata?.full_name as string) ||
                   base.user.fullName,
                 onboardingCompleted: false,
+                ...(cached?.user || {}),
                 ...(bundle?.user || {}),
               };
               const mergedPrefs: UserPreferences = {
                 ...base.preferences,
                 userId: data.user.id,
+                ...(cached?.preferences || {}),
                 ...(bundle?.preferences || {}),
               };
-              const mergedMess = bundle?.messMenu || base.messMenu;
+              const mergedMess =
+                bundle?.messMenu || cached?.messMenu || base.messMenu;
+              const mergedMenus = cached?.messMenus?.length
+                ? cached.messMenus
+                : [mergedMess];
               const mergedSchedule =
-                bundle?.schedule || generateWeeklySchedule(mergedPrefs);
+                bundle?.schedule ||
+                cached?.schedule ||
+                generateWeeklySchedule(mergedPrefs);
               const mergedMeals =
                 bundle?.weeklyMealPlans ||
+                cached?.weeklyMealPlans ||
                 WEEKDAYS.map((day) =>
                   generateDailyMealPlan(day, mergedUser, mergedPrefs, mergedMess)
                 );
               const mergedActivity =
                 bundle?.weeklyActivityPlan ||
-                generateWeeklyActivityPlan(mergedUser, mergedPrefs, mergedSchedule);
+                cached?.weeklyActivityPlan ||
+                generateWeeklyActivityPlan(
+                  mergedUser,
+                  mergedPrefs,
+                  mergedSchedule
+                );
+              const mergedConvs =
+                sbConvs && sbConvs.length > 0
+                  ? sbConvs
+                  : cached?.conversations?.length
+                  ? cached.conversations
+                  : base.conversations;
+              const activeConvId =
+                cached?.activeConversationId &&
+                mergedConvs.some((c) => c.id === cached.activeConversationId)
+                  ? cached.activeConversationId
+                  : mergedConvs[0].id;
 
               if (mounted) {
                 setState({
                   ...base,
                   user: mergedUser,
                   preferences: mergedPrefs,
+                  messMenus: mergedMenus,
+                  activeMessMenuId: mergedMess.id,
                   messMenu: mergedMess,
                   schedule: mergedSchedule,
                   weeklyMealPlans: mergedMeals,
                   weeklyActivityPlan: mergedActivity,
-                  habits: bundle?.habits || base.habits,
-                  progressRecords: bundle?.progressRecords || base.progressRecords,
-                  notifications: bundle?.notifications || base.notifications,
+                  habits: bundle?.habits || cached?.habits || base.habits,
+                  progressRecords:
+                    bundle?.progressRecords ||
+                    cached?.progressRecords ||
+                    base.progressRecords,
+                  notifications:
+                    bundle?.notifications ||
+                    cached?.notifications ||
+                    base.notifications,
+                  conversations: mergedConvs,
+                  activeConversationId: activeConvId,
+                  chatMessages: deriveActiveMessages(mergedConvs, activeConvId),
                   isLoading: false,
                 });
               }
               return;
             }
           }
+        }
+
+        // Local/Demo fallback hydration (strictly scoped by active user ID)
+        const cached = loadUserScopedState<Partial<AppState>>(localStorage);
+        if (mounted && cached?.user) {
+          const base = buildInitialState(true, Boolean(cached.isDemoMode));
+          const convs = cached.conversations?.length
+            ? cached.conversations
+            : base.conversations;
+          const activeConvId =
+            cached.activeConversationId &&
+            convs.some((c) => c.id === cached.activeConversationId)
+              ? cached.activeConversationId
+              : convs[0].id;
+          setState({
+            ...base,
+            ...cached,
+            conversations: convs,
+            activeConversationId: activeConvId,
+            chatMessages: deriveActiveMessages(convs, activeConvId),
+            isLoading: false,
+          });
+          return;
         }
       } catch {
         // Fallback cleanly
@@ -222,16 +346,34 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     }
 
     hydrate();
+
+    let authSub: { unsubscribe: () => void } | null = null;
+    if (supabaseEnabled) {
+      const supabase = createClient();
+      if (supabase) {
+        const { data } = supabase.auth.onAuthStateChange((event, session) => {
+          if (!mounted) return;
+          if (event === "SIGNED_IN" && session?.user) {
+            void hydrate();
+          } else if (event === "SIGNED_OUT") {
+            setState({ ...buildInitialState(false, false), isLoading: false });
+          }
+        });
+        authSub = data.subscription;
+      }
+    }
+
     return () => {
       mounted = false;
+      authSub?.unsubscribe();
     };
   }, [supabaseEnabled]);
 
-  // Persist state to localStorage whenever authenticated
+  // Persist state scoped strictly to the authenticated user's ID
   useEffect(() => {
-    if (!state.isLoading && state.isAuthenticated) {
+    if (!state.isLoading && state.isAuthenticated && state.user.id) {
       try {
-        localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
+        saveUserScopedState(localStorage, state.user.id, state);
       } catch {
         // Ignore quota errors
       }
@@ -245,14 +387,24 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
 
   const signInWithEmail = async (email: string, password: string) => {
     if (!supabaseEnabled) {
-      // Allow local sign-in with any valid email/password in demo mode
+      const localId = `local-${email.toLowerCase().replace(/[^a-z0-9]/g, "-")}`;
+      const existing = loadUserScopedState<AppState>(localStorage, localId);
+      if (existing && existing.user) {
+        setState({ ...existing, isAuthenticated: true, isLoading: false });
+        return {};
+      }
       const base = buildInitialState(true, true);
       setState({
         ...base,
         user: {
           ...base.user,
+          id: localId,
           email,
           fullName: email.split("@")[0].replace(/[._]/g, " "),
+        },
+        preferences: {
+          ...base.preferences,
+          userId: localId,
         },
       });
       return {};
@@ -266,7 +418,14 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     if (error) return { error: error.message };
     if (data.user) {
       const base = buildInitialState(true, false);
-      const bundle = await loadUserBundleFromSupabase(data.user.id);
+      const [bundle, sbConvs] = await Promise.all([
+        loadUserBundleFromSupabase(data.user.id),
+        loadConversationsFromSupabase(data.user.id),
+      ]);
+      const convs =
+        sbConvs && sbConvs.length > 0 ? sbConvs : base.conversations;
+      const activeConvId = convs[0].id;
+      const mess = bundle?.messMenu || base.messMenu;
       setState({
         ...base,
         user: {
@@ -283,13 +442,19 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
           userId: data.user.id,
           ...(bundle?.preferences || {}),
         },
-        messMenu: bundle?.messMenu || base.messMenu,
+        messMenus: [mess],
+        activeMessMenuId: mess.id,
+        messMenu: mess,
         schedule: bundle?.schedule || base.schedule,
         weeklyMealPlans: bundle?.weeklyMealPlans || base.weeklyMealPlans,
-        weeklyActivityPlan: bundle?.weeklyActivityPlan || base.weeklyActivityPlan,
+        weeklyActivityPlan:
+          bundle?.weeklyActivityPlan || base.weeklyActivityPlan,
         habits: bundle?.habits || base.habits,
         progressRecords: bundle?.progressRecords || base.progressRecords,
         notifications: bundle?.notifications || base.notifications,
+        conversations: convs,
+        activeConversationId: activeConvId,
+        chatMessages: deriveActiveMessages(convs, activeConvId),
       });
     }
     return {};
@@ -301,14 +466,20 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     fullName: string
   ) => {
     if (!supabaseEnabled) {
+      const localId = `local-${email.toLowerCase().replace(/[^a-z0-9]/g, "-")}`;
       const base = buildInitialState(true, true);
       setState({
         ...base,
         user: {
           ...base.user,
+          id: localId,
           email,
           fullName,
           onboardingCompleted: false,
+        },
+        preferences: {
+          ...base.preferences,
+          userId: localId,
         },
       });
       return {};
@@ -335,6 +506,10 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
           fullName,
           onboardingCompleted: false,
         },
+        preferences: {
+          ...base.preferences,
+          userId: data.user.id,
+        },
       });
     }
     return {};
@@ -351,7 +526,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     const { error } = await supabase.auth.signInWithOAuth({
       provider: "google",
       options: {
-        redirectTo: `${window.location.origin}/dashboard`,
+        redirectTo: `${window.location.origin}/auth/callback?next=/dashboard`,
       },
     });
     if (error) return { error: error.message };
@@ -371,11 +546,12 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   };
 
   const signOut = async () => {
+    const currentId = state.user.id;
     if (supabaseEnabled) {
       const supabase = createClient();
       await supabase?.auth.signOut();
     }
-    localStorage.removeItem(STORAGE_KEY);
+    clearUserScopedState(localStorage, currentId);
     setState({ ...buildInitialState(false, false), isLoading: false });
   };
 
@@ -473,10 +649,19 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
 
   const regenerateSchedule = () => {
     setState((prev) => {
-      const schedule = generateWeeklySchedule(prev.preferences);
+      const effectivePrefs = prev.examWeekMode
+        ? {
+            ...prev.preferences,
+            comfortableActivityDurationMin: Math.min(
+              15,
+              prev.preferences.comfortableActivityDurationMin || 15
+            ),
+          }
+        : prev.preferences;
+      const schedule = generateWeeklySchedule(effectivePrefs);
       const weeklyActivityPlan = generateWeeklyActivityPlan(
         prev.user,
-        prev.preferences,
+        effectivePrefs,
         schedule
       );
       if (supabaseEnabled && !prev.isDemoMode) {
@@ -487,11 +672,37 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     });
   };
 
+  const setExamWeekMode = (enabled: boolean) => {
+    setState((prev) => {
+      const effectivePrefs = enabled
+        ? {
+            ...prev.preferences,
+            comfortableActivityDurationMin: Math.min(
+              15,
+              prev.preferences.comfortableActivityDurationMin || 15
+            ),
+          }
+        : prev.preferences;
+      const schedule = generateWeeklySchedule(effectivePrefs);
+      const weeklyActivityPlan = generateWeeklyActivityPlan(
+        prev.user,
+        effectivePrefs,
+        schedule
+      );
+      return {
+        ...prev,
+        examWeekMode: enabled,
+        schedule,
+        weeklyActivityPlan,
+      };
+    });
+  };
+
   const addScheduleItem = (item: Omit<ScheduleItem, "id">) => {
     setState((prev) => {
       const schedule = [
         ...prev.schedule,
-        { ...item, id: `custom-${Date.now()}` },
+        { ...item, id: `custom-${crypto.randomUUID()}` },
       ].sort((a, b) => a.startTime.localeCompare(b.startTime));
       if (supabaseEnabled && !prev.isDemoMode) {
         void syncSchedulesToSupabase(prev.user.id, schedule);
@@ -524,6 +735,9 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
 
   const updateMessMenu = (menu: MessMenu) => {
     setState((prev) => {
+      const messMenus = prev.messMenus.some((m) => m.id === menu.id)
+        ? prev.messMenus.map((m) => (m.id === menu.id ? menu : m))
+        : [...prev.messMenus, menu];
       const weeklyMealPlans = WEEKDAYS.map((day) =>
         generateDailyMealPlan(day, prev.user, prev.preferences, menu)
       );
@@ -531,7 +745,49 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         void syncMessMenuToSupabase(prev.user.id, menu);
         void syncMealPlansToSupabase(prev.user.id, weeklyMealPlans);
       }
-      return { ...prev, messMenu: menu, weeklyMealPlans };
+      return {
+        ...prev,
+        messMenus,
+        activeMessMenuId: menu.id,
+        messMenu: menu,
+        weeklyMealPlans,
+      };
+    });
+  };
+
+  const addMessMenu = (menu: MessMenu) => {
+    setState((prev) => {
+      const messMenus = [...prev.messMenus, menu];
+      const weeklyMealPlans = WEEKDAYS.map((day) =>
+        generateDailyMealPlan(day, prev.user, prev.preferences, menu)
+      );
+      if (supabaseEnabled && !prev.isDemoMode) {
+        void syncMessMenuToSupabase(prev.user.id, menu);
+        void syncMealPlansToSupabase(prev.user.id, weeklyMealPlans);
+      }
+      return {
+        ...prev,
+        messMenus,
+        activeMessMenuId: menu.id,
+        messMenu: menu,
+        weeklyMealPlans,
+      };
+    });
+  };
+
+  const selectMessMenu = (id: string) => {
+    setState((prev) => {
+      const found = prev.messMenus.find((m) => m.id === id);
+      if (!found) return prev;
+      const weeklyMealPlans = WEEKDAYS.map((day) =>
+        generateDailyMealPlan(day, prev.user, prev.preferences, found)
+      );
+      return {
+        ...prev,
+        activeMessMenuId: found.id,
+        messMenu: found,
+        weeklyMealPlans,
+      };
     });
   };
 
@@ -540,7 +796,12 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       const weeklyMealPlans = day
         ? prev.weeklyMealPlans.map((p) =>
             p.day === day
-              ? generateDailyMealPlan(day, prev.user, prev.preferences, prev.messMenu)
+              ? generateDailyMealPlan(
+                  day,
+                  prev.user,
+                  prev.preferences,
+                  prev.messMenu
+                )
               : p
           )
         : WEEKDAYS.map((d) =>
@@ -719,11 +980,151 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     });
   };
 
-  const appendChatMessages = (msgs: ChatMessage[]) => {
+  const updateBrowserNotifications = (
+    patch: Partial<BrowserNotificationSettings>
+  ) => {
     setState((prev) => ({
       ...prev,
-      chatMessages: [...prev.chatMessages, ...msgs],
+      browserNotifications: { ...prev.browserNotifications, ...patch },
     }));
+  };
+
+  const createConversation = (title?: string): string => {
+    const id = `conv-${crypto.randomUUID()}`;
+    const now = new Date().toISOString();
+    const newConv: ChatConversation = {
+      id,
+      title: title || "New Conversation",
+      createdAt: now,
+      updatedAt: now,
+      messages: [],
+    };
+    setState((prev) => {
+      const conversations = [newConv, ...prev.conversations];
+      if (supabaseEnabled && !prev.isDemoMode) {
+        void syncConversationToSupabase(prev.user.id, newConv);
+      }
+      return {
+        ...prev,
+        conversations,
+        activeConversationId: id,
+        chatMessages: [],
+      };
+    });
+    return id;
+  };
+
+  const selectConversation = (id: string) => {
+    setState((prev) => {
+      if (!prev.conversations.some((c) => c.id === id)) return prev;
+      return {
+        ...prev,
+        activeConversationId: id,
+        chatMessages: deriveActiveMessages(prev.conversations, id),
+      };
+    });
+  };
+
+  const deleteConversation = (id: string) => {
+    setState((prev) => {
+      const remaining = prev.conversations.filter((c) => c.id !== id);
+      const nextConvs =
+        remaining.length > 0 ? remaining : [makeDefaultConversation()];
+      const nextActive =
+        prev.activeConversationId === id
+          ? nextConvs[0].id
+          : prev.activeConversationId;
+      if (supabaseEnabled && !prev.isDemoMode) {
+        void deleteConversationFromSupabase(prev.user.id, id);
+      }
+      return {
+        ...prev,
+        conversations: nextConvs,
+        activeConversationId: nextActive,
+        chatMessages: deriveActiveMessages(nextConvs, nextActive),
+      };
+    });
+  };
+
+  const clearActiveConversation = () => {
+    setState((prev) => {
+      const conversations = prev.conversations.map((c) =>
+        c.id === prev.activeConversationId
+          ? { ...c, messages: [], updatedAt: new Date().toISOString() }
+          : c
+      );
+      return { ...prev, conversations, chatMessages: [] };
+    });
+  };
+
+  const appendChatMessages = (
+    msgs: ChatMessage[],
+    conversationId?: string
+  ) => {
+    setState((prev) => {
+      const targetId = conversationId || prev.activeConversationId;
+      const now = new Date().toISOString();
+      const conversations = prev.conversations.map((c) => {
+        if (c.id !== targetId) return c;
+        const firstUserMsg = msgs.find((m) => m.role === "user");
+        const autoTitle =
+          c.messages.length <= 1 &&
+          (c.title === "New Conversation" || c.title === "Wellness & Hostel Chat") &&
+          firstUserMsg
+            ? firstUserMsg.content.slice(0, 42) +
+              (firstUserMsg.content.length > 42 ? "…" : "")
+            : c.title;
+        const updated: ChatConversation = {
+          ...c,
+          title: autoTitle,
+          updatedAt: now,
+          messages: [...c.messages, ...msgs],
+        };
+        if (supabaseEnabled && !prev.isDemoMode) {
+          void syncConversationToSupabase(prev.user.id, updated);
+        }
+        return updated;
+      });
+      return {
+        ...prev,
+        conversations,
+        chatMessages: deriveActiveMessages(
+          conversations,
+          prev.activeConversationId
+        ),
+      };
+    });
+  };
+
+  const updateChatMessage = (
+    conversationId: string,
+    messageId: string,
+    patch: Partial<ChatMessage>
+  ) => {
+    setState((prev) => {
+      const conversations = prev.conversations.map((c) => {
+        if (c.id !== conversationId) return c;
+        const updated: ChatConversation = {
+          ...c,
+          updatedAt: new Date().toISOString(),
+          messages: c.messages.map((m) =>
+            m.id === messageId ? { ...m, ...patch } : m
+          ),
+        };
+        if (supabaseEnabled && !prev.isDemoMode && patch.content !== undefined) {
+          void syncConversationToSupabase(prev.user.id, updated);
+        }
+        return updated;
+      });
+      return {
+        ...prev,
+        conversations,
+        chatMessages: deriveActiveMessages(
+          conversations,
+          prev.activeConversationId
+        ),
+      };
+    });
   };
 
   const resetDemoData = () => {
@@ -747,10 +1148,13 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         completeOnboarding,
         toggleScheduleComplete,
         regenerateSchedule,
+        setExamWeekMode,
         addScheduleItem,
         updateScheduleItem,
         deleteScheduleItem,
         updateMessMenu,
+        addMessMenu,
+        selectMessMenu,
         regenerateMealPlans,
         replaceMealInPlan,
         toggleMealComplete,
@@ -760,7 +1164,13 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         toggleActivityDayComplete,
         regenerateActivityPlan,
         markNotificationRead,
+        updateBrowserNotifications,
+        createConversation,
+        selectConversation,
+        deleteConversation,
+        clearActiveConversation,
         appendChatMessages,
+        updateChatMessage,
         resetDemoData,
       }}
     >

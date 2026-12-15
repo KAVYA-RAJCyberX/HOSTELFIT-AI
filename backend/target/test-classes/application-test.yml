@@ -1,0 +1,24 @@
+spring:
+  datasource:
+    url: jdbc:h2:mem:hostelfit_test;MODE=PostgreSQL;DB_CLOSE_DELAY=-1
+    username: sa
+    password:
+    driver-class-name: org.h2.Driver
+  jpa:
+    hibernate:
+      ddl-auto: create-drop
+    properties:
+      hibernate:
+        dialect: org.hibernate.dialect.H2Dialect
+  security:
+    oauth2:
+      resourceserver:
+        jwt:
+          jwk-set-uri: https://localhost/.well-known/jwks.json
+
+hostelfit:
+  openai:
+    api-key: ""
+    model: gpt-4o-mini
+  rate-limit:
+    ai-requests-per-minute: 5

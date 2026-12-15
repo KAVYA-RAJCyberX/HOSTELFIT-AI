@@ -1,0 +1,17 @@
+{
+  "name": "HostelFit AI — Student Wellness",
+  "short_name": "HostelFit AI",
+  "description": "AI-powered healthy lifestyle planner for college students living in hostels.",
+  "start_url": "/dashboard",
+  "display": "standalone",
+  "background_color": "#FAF9F5",
+  "theme_color": "#4E7A5B",
+  "icons": [
+    {
+      "src": "/icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}

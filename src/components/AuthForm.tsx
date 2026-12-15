@@ -22,7 +22,13 @@ export function AuthForm({ mode }: { mode: "login" | "signup" }) {
   const [password, setPassword] = useState("");
   const [resetMode, setResetMode] = useState(false);
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
-  const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [errorMsg, setErrorMsg] = useState<string | null>(() => {
+    if (typeof window === "undefined") return null;
+    const err = new URLSearchParams(window.location.search).get("error");
+    return err === "oauth_callback_failed"
+      ? "Google sign-in could not be completed. Please verify your Supabase Redirect URLs include /auth/callback and try again."
+      : null;
+  });
   const [submitting, setSubmitting] = useState(false);
 
   const handleSubmit = async (e: React.FormEvent) => {

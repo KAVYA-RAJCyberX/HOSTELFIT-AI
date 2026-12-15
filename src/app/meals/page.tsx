@@ -80,27 +80,32 @@ export default function MealsPage() {
   const handleReplaceMeal = async (meal: PlannedMeal) => {
     setReplacingId(meal.id);
     try {
-      const res = await fetch("/api/ai/meals", {
+      const res = await fetch("/api/ai/meal-replacement", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           day: selectedDay,
-          user,
-          preferences,
-          messMenu,
-          replaceCategory: meal.category,
+          currentMeal: {
+            id: meal.id,
+            category: meal.category,
+            title: meal.title,
+            affordableAlternative: meal.affordableAlternative,
+          },
+          dietaryPreference: user.dietaryPreference,
+          allergies: user.allergies,
+          budgetInr: preferences.dailyFoodBudgetInr,
+          ageRange: user.ageRange,
         }),
       });
       if (res.ok) {
         const data = await res.json();
-        const candidate: PlannedMeal | undefined = data.plan?.meals?.[0];
+        const candidate: PlannedMeal | undefined = data.meal;
         if (candidate && candidate.title !== meal.title) {
           replaceMealInPlan(selectedDay, meal.id, candidate);
           setReplacingId(null);
           return;
         }
       }
-      // Smart local swap to affordable alternative
       replaceMealInPlan(selectedDay, meal.id, {
         ...meal,
         title: meal.affordableAlternative.split("(")[0].trim(),

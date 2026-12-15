@@ -233,4 +233,29 @@ export interface ChatMessage {
   role: "user" | "assistant";
   content: string;
   timestamp: string;
+  source?: "openai" | "fallback";
+}
+
+export interface ChatConversation {
+  id: string;
+  title: string;
+  createdAt: string;
+  updatedAt: string;
+  messages: ChatMessage[];
+}
+
+export interface ImportedTimetableSlot {
+  id: string;
+  day: Weekday;
+  subject: string;
+  type: "lecture" | "practical" | "study";
+  startTime: string;
+  endTime: string;
+  location?: string;
+}
+
+export interface BrowserNotificationSettings {
+  enabled: boolean;
+  quietStart: string; // HH:mm e.g. "22:30"
+  quietEnd: string;   // HH:mm e.g. "07:00"
 }

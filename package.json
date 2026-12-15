@@ -7,7 +7,7 @@
     "build": "next build",
     "start": "next start",
     "lint": "eslint",
-    "test": "node --test src/lib/planner-engine.test.ts"
+    "test": "node --test src/lib/planner-engine.test.ts src/lib/ai-and-security.test.ts src/lib/assistant-10-prompts.test.ts"
   },
   "dependencies": {
     "@supabase/ssr": "^0.12.7",
@@ -17,9 +17,11 @@
     "openai": "^7.74.1",
     "react": "19.3.1",
     "react-dom": "19.3.1",
-    "recharts": "^3.11.3"
+    "recharts": "^3.11.3",
+    "zod": "^4.6.7"
   },
   "devDependencies": {
+    "@playwright/test": "^1.66.0",
     "@tailwindcss/turbopack": "4.3.3",
     "@types/node": "^20",
     "@types/react": "^19",
